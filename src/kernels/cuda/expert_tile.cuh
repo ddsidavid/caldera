@@ -1,0 +1,727 @@
+#pragma once
+// src/kernels/cuda/expert_tile.cuh - grouped expert products (NVFP4 / MXFP8 weights) on tensor cores, the weights as the
+// MMA's M side. Device code only: a model's translation unit instantiates the kernels with its own finish (see
+// down_kernel) and must target the a-variant of the architecture (the E2M1 codes convert with cvt.rn.f16x2.e2m1x2).
+//
+// The tile design is adapted from ingine-batch's batch/moe.cu (Apache-2.0): few entries an expert, so a work item is ROWS
+// weight rows (warps of 16) x one tile of up to TT entries of one expert over the whole K; each weight is decoded once a
+// tile, straight from the staged codes into A fragments in registers; K streams in chunks of 128 values through NS
+// shared-memory stages (cp.async, weights read once: evict-first), two or more blocks an SM.
+//
+// Numerics. A weight decodes exactly into the MMA's A type: NVFP4 as E2M1 times its UE4M3 sub-block scale in f16 (at
+// most 5 significant bits, |w| in [2^-10, 2688]); MXFP8 as E4M3 times its UE8M0 block scale in bf16. The activations
+// come as rows of f16 (NVFP4) or bf16 (MXFP8) values in the pair layout (xh_pos). An output is the sum of four fp32 MMA
+// chains over K, chain m taking the m-th k16 product of every 64 values in K order, added as (c0 + c1) + (c2 + c3), then
+// times the expert's FP32 scale (NVFP4). Nothing in it depends on the tile's shape, its other entries or the call's
+// size, so an entry gives the same bits alone and batched, at every tile shape.
+//
+// K order. Thread c (lane & 3) of a quad owns values 16 c .. 16 c + 15 of every 64 (an NVFP4 sub-block); its pair j
+// (j = 0..7) is values (16 c + j, 16 c + j + 8): the two nibbles of NVFP4 code byte j, and the activation row's word j
+// of the group (xh_pos). k16 product m takes pairs 2 m and 2 m + 1 of every thread.
+
+#include "basalt/kernels/expert_rows.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/pdl.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <type_traits>
+
+namespace basalt::kernels::xt {
+
+constexpr int kNvfp4 = 40, kMxfp8 = 46;
+constexpr int kChunk = 128;          ///< k a pipeline stage carries
+constexpr int kTicketCh = 64;        ///< channels one finish ticket counts
+constexpr int kMaxGroups = 256;      ///< groups (experts) a call has at most
+
+/// Wave 2A: Opt-in 1D TMA cp.async.bulk + immediate 1.0 L2::evict_first on NVFP4 expert weights (default OFF).
+inline bool moe_tma_evict_enabled() {
+    static const bool on = [] {
+        const char* s = std::getenv("BASALT_PATHB_MOE_TMA_EVICT");
+        return s && *s && std::strcmp(s, "0") != 0 && std::strcmp(s, "off") != 0;
+    }();
+    return on;
+}
+
+/// The tile shape of a call: work items of ROWS weight rows x TT entries, NS stages.
+template<int TY, int K, int TT_, int ROWS_, int NS_>
+struct Cfg {
+    static constexpr int TT = TT_, ROWS = ROWS_, NS = NS_, NT = 2 * ROWS_;
+    static constexpr int ROWB = TY == kNvfp4 ? K / 64 * 36 : K / 128 * 132;   ///< bytes of a weight row
+    static constexpr int CB = TY == kNvfp4 ? 72 : 132;                         ///< bytes of a row's chunk
+    static constexpr int WSZ = TY == kNvfp4 ? 80 : 136;  ///< 16B-aligned SMEM row stride (80B enables 16B-aligned 1D TMA for NVFP4)
+    static constexpr int WP = TY == kNvfp4 ? (CB / 8) : (WSZ / 8);             ///< 8B pieces for cp_async8 (9 for NVFP4, 17 for MXFP8)
+    static constexpr int KC = K / kChunk;
+    static constexpr int AST = 2 * kChunk + 16;          ///< a staged activation chunk's stride (16 more: no bank conflicts)
+    static constexpr int W_SLOT = ROWS * WSZ, A_SLOT = TT * AST, SLOT = W_SLOT + A_SLOT;
+    static constexpr int SMEM = NS * SLOT;
+    static_assert(K % kChunk == 0 && ROWS % 16 == 0 && TT % 8 == 0 && W_SLOT % 16 == 0, "tile shape");
+    static_assert(KC >= NS, "pipeline stages fit K chunks");
+    static_assert(SMEM <= 100 * 1024, "stages fit an SM's shared memory");
+};
+
+// ---- device helpers -------------------------------------------------------------------------------------------------
+
+__device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+
+__device__ __forceinline__ uint64_t evict_first_policy() {
+    uint64_t p;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    return p;
+}
+// (the 8-byte copy takes no L2 cache hint: the hinted form traps on sm_120)
+__device__ __forceinline__ void cp_async8(void* dst, const void* src, uint64_t pol) {
+    (void) pol;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+}
+__device__ __forceinline__ void cp_async16(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+template<int N>
+__device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
+__device__ __forceinline__ void prefetch_l2(const void* p) {
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(p) : "memory");
+}
+// Wave 2: 1D TMA (cp.async.bulk + immediate 1.0 L2::evict_first) + mbarrier + acq_rel ticket helpers (SM90+/SM120).
+__device__ __forceinline__ void mbar_init(uint64_t* mbar, uint32_t arrive_count) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(smem_u32(mbar)), "r"(arrive_count) : "memory");
+#else
+    (void) mbar; (void) arrive_count;
+#endif
+}
+__device__ __forceinline__ void mbar_fence_init() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void fence_proxy_async_shared() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void mbar_expect_tx(uint64_t* mbar, uint32_t bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("mbarrier.arrive.expect_tx.relaxed.cta.shared::cta.b64 _, [%0], %1;\n"
+                 :: "r"(smem_u32(mbar)), "r"(bytes) : "memory");
+#else
+    (void) mbar; (void) bytes;
+#endif
+}
+__device__ __forceinline__ void mbar_wait(uint64_t* mbar, uint32_t phase) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile(
+        "{\n"
+        ".reg .pred p;\n"
+        "L_xt_mbar_%=:\n"
+        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n"
+        "@!p bra L_xt_mbar_%=;\n"
+        "}\n"
+        :: "r"(smem_u32(mbar)), "r"(phase) : "memory");
+#else
+    (void) mbar; (void) phase;
+#endif
+}
+__device__ __forceinline__ void tma_load_1d_evict(void* dst, const void* src, uint32_t bytes, uint64_t* mbar, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile(
+        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;\n"
+        :: "r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(mbar)), "l"(pol) : "memory");
+#else
+    (void) dst; (void) src; (void) bytes; (void) mbar; (void) pol;
+#endif
+}
+__device__ __forceinline__ void tma_load_1d(void* dst, const void* src, uint32_t bytes, uint64_t* mbar) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile(
+        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n"
+        :: "r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(mbar)) : "memory");
+#else
+    (void) dst; (void) src; (void) bytes; (void) mbar;
+#endif
+}
+__device__ __forceinline__ int atomic_add_acq_rel_gpu(int* addr, int val) {
+    int old;
+    asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], %2;\n" : "=r"(old) : "l"(addr), "r"(val) : "memory");
+    return old;
+}
+
+template<bool BF>
+__device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    if constexpr (BF)
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    else
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// the four bytes of a word as four f16 pairs of E2M1 codes, exactly: byte j (first code in its low nibble) as d[j] (the
+// conversions read the bytes in place, no shifts)
+__device__ __forceinline__ void e2m1x8_f16x2(uint32_t w, uint32_t (&d)[4]) {
+    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4;\n"
+        " cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3; }"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(w));
+}
+// the two halves of a word as two f16 pairs of E4M3 codes, exactly (read in place)
+__device__ __forceinline__ void e4m3x4_f16x2(uint32_t w, uint32_t& lo, uint32_t& hi) {
+    asm("{ .reg .b16 h0, h1; mov.b32 {h0, h1}, %2; cvt.rn.f16x2.e4m3x2 %0, h0; cvt.rn.f16x2.e4m3x2 %1, h1; }"
+        : "=r"(lo), "=r"(hi) : "r"(w));
+}
+// NVFP4's UE4M3 sub-block scale, whole, in both halves of an f16 pair (bit 7 ignored, 0x7F as 0): the value the other
+// NVFP4 kernels use (ggml halves it and doubles the codes)
+// Branch free: the byte converts in both halves, its magnitude kept (bit 7 is E4M3's sign), and 0x7F's NaN becomes 0 in
+// the max with 0 (max takes the other operand of a NaN).
+__device__ __forceinline__ uint32_t ue4m3_f16x2(uint32_t x) {
+    uint32_t d;
+    asm("{ .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cvt.u16.u32 t, r; cvt.rn.f16x2.e4m3x2 %0, t;"
+        " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(x));
+    return d;
+}
+// MXFP8's UE8M0 block scale (0xFF as 0, 0 as 2^-127)
+__device__ __forceinline__ float ue8m0_f32(uint32_t u) {
+    return u == 0xFFu ? 0.0f : u == 0u ? __uint_as_float(0x00400000u) : __uint_as_float(u << 23);
+}
+__device__ __forceinline__ uint32_t hmul2_u(uint32_t a, uint32_t b) {
+    const __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&a), *reinterpret_cast<const __half2*>(&b));
+    return *reinterpret_cast<const uint32_t*>(&r);
+}
+// an f16 pair (exact E4M3 values) times a power of two, as a bf16 pair (exact)
+__device__ __forceinline__ uint32_t f16x2_scaled_bf16x2(uint32_t h, float s) {
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x * s, f.y * s);
+    return *reinterpret_cast<const uint32_t*>(&b);
+}
+
+/// A thread's 8 pairs of one staged weight row for 64-value step h of the chunk: pair j as a register (f16 NVFP4, bf16
+/// MXFP8). `row` is the staged row (WSZ bytes), `o` the chunk's offset in it (MXFP8: 0 or 4).
+template<int TY>
+__device__ __forceinline__ void decode_row(const uint8_t* row, int o, int h, int c, uint32_t (&p)[8]) {
+    if constexpr (TY == kNvfp4) {   // block h of the chunk: 4 scale bytes, then 4 sub-blocks of 8 code bytes
+        const uint8_t* blk = row + o + h * 36;
+        const uint32_t s2 = ue4m3_f16x2(blk[c]);
+        const uint32_t u0 = *reinterpret_cast<const uint32_t*>(blk + 4 + 8 * c);
+        const uint32_t u1 = *reinterpret_cast<const uint32_t*>(blk + 8 + 8 * c);
+        uint32_t d0[4], d1[4];
+        e2m1x8_f16x2(u0, d0);
+        e2m1x8_f16x2(u1, d1);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            p[j] = hmul2_u(d0[j], s2);
+            p[4 + j] = hmul2_u(d1[j], s2);
+        }
+    } else {   // the chunk is one block: 4 scale bytes, then 128 codes; this thread's 16 in 32-value block 2 h + c / 2
+        const uint8_t* blk = row + o;
+        const float s = ue8m0_f32(blk[2 * h + (c >> 1)]);
+        const uint32_t* q = reinterpret_cast<const uint32_t*>(blk + 4 + 64 * h + 16 * c);
+        const uint32_t w0 = q[0], w1 = q[1], w2 = q[2], w3 = q[3];
+        const uint32_t x01 = __byte_perm(w0, w2, 0x5140), x23 = __byte_perm(w0, w2, 0x7362);
+        const uint32_t x45 = __byte_perm(w1, w3, 0x5140), x67 = __byte_perm(w1, w3, 0x7362);
+        uint32_t h[8];
+        e4m3x4_f16x2(x01, h[0], h[1]);
+        e4m3x4_f16x2(x23, h[2], h[3]);
+        e4m3x4_f16x2(x45, h[4], h[5]);
+        e4m3x4_f16x2(x67, h[6], h[7]);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) p[j] = f16x2_scaled_bf16x2(h[j], s);
+    }
+}
+
+/// The NVFP4 expert's FP32 scales {gate, up, down} at the blob's end; MXFP8: 1.
+template<int TY>
+__device__ __forceinline__ float expert_scale(const void* blob, const NativeExpertLayout& L, int m) {
+    if constexpr (TY == kNvfp4) return reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(blob) + L.bytes - 16)[m];
+    else return 1.0f;
+}
+
+/// The layout's SwiGLU (softcapped, limited or plain), the other expert kernels' arithmetic.
+__device__ __forceinline__ float swiglu(const NativeExpertLayout& L, float g, float u) {
+    if (L.gate_softcap > 0.0f || L.up_softcap > 0.0f) {
+        const float cg = L.gate_softcap, cu = L.up_softcap;
+        const float gs = cg > 0.0f ? cg * tanhf(g / cg) : g;
+        const float us = cu > 0.0f ? cu * tanhf(u / cu) : u;
+        return __fmul_rn(__fmul_rn(gs, 1.0f / (1.0f + expf(-g))), us);
+    }
+    if (L.swiglu_limit > 0.0f) {
+        const float gl = fminf(g, L.swiglu_limit);
+        const float ul = fmaxf(fminf(u, L.swiglu_limit), -L.swiglu_limit);
+        return __fmul_rn(gl / (1.0f + expf(-gl)), ul);
+    }
+    return __fmul_rn(g / (1.0f + expf(-g)), u);
+}
+
+/// The call's plan (one group an expert on the card, its entries in row order): ptr[g] the blob, start[g]..start[g + 1]
+/// its entries, dst[e] the output row of entry e (row * k + slot), tok[e] its row.
+struct Plan {
+    const unsigned long long* ptr = nullptr;
+    const int32_t* start = nullptr;
+    const int32_t* n_groups = nullptr;
+    const int32_t* dst = nullptr;
+    const int32_t* tok = nullptr;
+    const ExpertTileDesc* tiles = nullptr;   // C-24: optional compact LPT tile list (O(1) lookup, persistent grid)
+    const int32_t* n_tiles = nullptr;        // C-24: optional compact tile count
+    bool tma_evict = moe_tma_evict_enabled(); // Wave 2A: opt-in BASALT_PATHB_MOE_TMA_EVICT=1 (default OFF)
+};
+
+/// Work item `item` of a grid of tiles x nblk: its group, first entry and entries (group -1: past the call's tiles).
+template<int TT>
+__device__ __forceinline__ void find_tile(const Plan& P, int tile, int* s_t) {
+    const int lane = threadIdx.x & 31;
+    if (lane == 0) s_t[0] = -1;
+    __syncwarp();
+    const int ng = *P.n_groups;
+    int before = 0;
+    for (int g0 = 0; g0 < ng; g0 += 32) {
+        const int gi = g0 + lane;
+        const int e0 = gi < ng ? P.start[gi] : 0;
+        const int cnt = gi < ng ? P.start[gi + 1] - e0 : 0;
+        const int nt = (cnt + TT - 1) / TT;
+        int inc = nt;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int v = __shfl_up_sync(0xffffffffu, inc, o);
+            if (lane >= o) inc += v;
+        }
+        const int ex = before + inc - nt;
+        if (tile >= ex && tile < ex + nt) {
+            const int u = tile - ex;
+            s_t[0] = gi;
+            s_t[1] = e0 + u * TT;
+            s_t[2] = min(TT, cnt - u * TT);
+        }
+        before += __shfl_sync(0xffffffffu, inc, 31);
+    }
+}
+
+/// The work of one item: the staged chunks' products, kept in acc. GU: smem rows [0, ROWS / 2) are gate rows i0.., the
+/// rest the same up rows; the thread's A rows g and g + 8 are gate and up row i0 + 8 w + g. Down: smem row r is output
+/// channel n0 + r; A rows g and g + 8 are channels n0 + 16 w + 2 g and the next.
+template<int TY, int K, bool GU, class C, int NB>
+__device__ __forceinline__ void item_loop(uint8_t* smem, const uint8_t* const* rowp, int n, const int* s_arow,
+                                          const uint16_t* __restrict__ X, float (&acc)[NB][4][4], uint64_t pol,
+                                          bool pre_issued, bool use_tma, uint64_t* s_mbar, uint32_t (&mbar_phase)[C::NS]) {
+    constexpr bool BF = TY == kMxfp8;
+    constexpr int kWarps = C::NT / 32;
+    constexpr int kRowsPerWarp = C::ROWS / kWarps;
+    static_assert(C::ROWS % kWarps == 0, "rows split evenly across warps");
+    const bool tma_on = (TY == kNvfp4) && use_tma;
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, c = lane & 3;
+    const int ra = GU ? 8 * w + g : 16 * w + 2 * g;
+    const int rb = GU ? C::ROWS / 2 + 8 * w + g : 16 * w + 2 * g + 1;
+#pragma unroll
+    for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+        for (int m = 0; m < 4; ++m) acc[nb][m][0] = acc[nb][m][1] = acc[nb][m][2] = acc[nb][m][3] = 0.0f;
+
+    constexpr int WS = (C::ROWS * C::WP + C::NT - 1) / C::NT, AS = (C::TT * 16 + C::NT - 1) / C::NT;
+    const uint8_t* const wbase =
+        reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(rowp[0]) & ~(uintptr_t) 7);
+    uint32_t woff[WS], wdst[WS];
+    if (!tma_on) {
+#pragma unroll
+        for (int k = 0; k < WS; ++k) {
+            const int id = tid + C::NT * k, r = id / C::WP, p = id - r * C::WP;
+            woff[k] = id < C::ROWS * C::WP ? (uint32_t) (rowp[r] - wbase) : 0u;
+            wdst[k] = (uint32_t) (r * C::WSZ + 8 * p) | (uint32_t) (8 * p) << 16;
+        }
+    }
+    uint32_t aoff[AS];
+#pragma unroll
+    for (int k = 0; k < AS; ++k) {
+        const int id = tid + C::NT * k, t = id >> 4, p = id & 15;
+        aoff[k] = id < C::TT * 16 && t < n ? (uint32_t) (s_arow[t] * K + 8 * p) : ~0u;
+    }
+    const auto load_w = [&](int q, int s) {
+        uint8_t* ws = smem + s * C::SLOT;
+        if (tma_on) {
+            // Wave 2A: 1D TMA cp.async.bulk + immediate 1.0 L2::evict_first (16B-aligned 80B covers 72B NVFP4 chunk;
+            // blob base is 16B-aligned and kNvfp4Tail=16B guarantees every last-row 80B transfer stays strictly in-bounds).
+            if (lane == 0) {
+                mbar_expect_tx(&s_mbar[s], (uint32_t) (kRowsPerWarp * C::WSZ));
+                const int r0_w = w * kRowsPerWarp;
+#pragma unroll
+                for (int i = 0; i < kRowsPerWarp; ++i) {
+                    const int r = r0_w + i;
+                    const uintptr_t addr = reinterpret_cast<uintptr_t>(rowp[r]) + (uintptr_t) (q * C::CB);
+                    const uint8_t* a16 = reinterpret_cast<const uint8_t*>(addr & ~(uintptr_t) 15);
+                    tma_load_1d_evict(ws + r * C::WSZ, a16, (uint32_t) C::WSZ, &s_mbar[s], pol);
+                }
+            }
+            return;
+        }
+#pragma unroll
+        for (int k = 0; k < WS; ++k) {
+            if (C::ROWS * C::WP % C::NT == 0 || tid + C::NT * k < C::ROWS * C::WP)
+                cp_async8(ws + (wdst[k] & 0xffffu), wbase + ((woff[k] + (uint32_t) (q * C::CB)) & ~7u) + (wdst[k] >> 16), pol);
+        }
+    };
+    const auto load_a = [&](int q, int s) {
+        uint8_t* as = smem + s * C::SLOT + C::W_SLOT;
+#pragma unroll
+        for (int k = 0; k < AS; ++k) {
+            const int id = tid + C::NT * k;
+            if (aoff[k] != ~0u) cp_async16(as + (id >> 4) * C::AST + 16 * (id & 15), X + aoff[k] + q * kChunk);
+        }
+    };
+#pragma unroll
+    for (int q = 0; q < C::NS - 1; ++q) {
+        if (!pre_issued) load_w(q, q);
+        load_a(q, q);
+        cp_commit();
+    }
+    const int oa = TY == kMxfp8 ? (int) (reinterpret_cast<uintptr_t>(rowp[ra]) & 7)
+                                : (tma_on ? (int) (reinterpret_cast<uintptr_t>(rowp[ra]) & 15) : 0);
+    const int ob = TY == kMxfp8 ? (int) (reinterpret_cast<uintptr_t>(rowp[rb]) & 7)
+                                : (tma_on ? (int) (reinterpret_cast<uintptr_t>(rowp[rb]) & 15) : 0);
+#pragma unroll 1
+    for (int q = 0; q < C::KC; ++q) {
+        const int cur_s = q % C::NS;
+        if (tma_on) {
+            mbar_wait(&s_mbar[cur_s], mbar_phase[cur_s]);
+            mbar_phase[cur_s] ^= 1u;
+        }
+        cp_wait<C::NS - 2>();
+        if (tma_on && q + C::NS - 1 < C::KC) fence_proxy_async_shared();
+        __syncthreads();   // chunk q is in, and every thread is done with the slot chunk q + NS - 1 takes
+        if (q + C::NS - 1 < C::KC) {
+            const int nxt_s = (q + C::NS - 1) % C::NS;
+            load_w(q + C::NS - 1, nxt_s);
+            load_a(q + C::NS - 1, nxt_s);
+        }
+        cp_commit();
+        const uint8_t* W = smem + cur_s * C::SLOT;
+        const uint8_t* A = W + C::W_SLOT;
+        // MXFP8: chunk offset mod 8; NVFP4 TMA: chunk offset mod 16 (0 or 8); NVFP4 cp_async8: 0.
+        const int qa = TY == kMxfp8 ? ((oa + 4 * q) & 7) : (tma_on ? ((oa + ((q & 1) << 3)) & 15) : 0);
+        const int qb = TY == kMxfp8 ? ((ob + 4 * q) & 7) : (tma_on ? ((ob + ((q & 1) << 3)) & 15) : 0);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            uint32_t pa[8], pb[8];
+            decode_row<TY>(W + ra * C::WSZ, qa, h, c, pa);
+            decode_row<TY>(W + rb * C::WSZ, qb, h, c, pb);
+            uint4 b[NB][2];
+#pragma unroll
+            for (int nb = 0; nb < NB; ++nb) {
+                const uint8_t* ar = A + (nb * 8 + g) * C::AST + 128 * h + 32 * c;
+                b[nb][0] = *reinterpret_cast<const uint4*>(ar);
+                b[nb][1] = *reinterpret_cast<const uint4*>(ar + 16);
+            }
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const uint32_t a[4] = {pa[2 * m], pb[2 * m], pa[2 * m + 1], pb[2 * m + 1]};
+#pragma unroll
+                for (int nb = 0; nb < NB; ++nb) {
+                    const uint4& bb = b[nb][m >> 1];
+                    if (m & 1) mma16816<BF>(acc[nb][m], a, bb.z, bb.w);
+                    else mma16816<BF>(acc[nb][m], a, bb.x, bb.y);
+                }
+            }
+        }
+    }
+    cp_wait<0>();
+}
+
+__device__ __forceinline__ float chains(const float (&a)[4][4], int i) {
+    return __fadd_rn(__fadd_rn(a[0][i], a[1][i]), __fadd_rn(a[2][i], a[3][i]));
+}
+
+/// Gate/up with the SwiGLU: work item = tile * (2 n_ff / ROWS) + row block; writes h [entry][n_ff] in the
+/// down's activation layout (f16 for an NVFP4 down, bf16 for MXFP8). X: the rows of the entries' tokens [row][n_embd].
+/// C-24: When P.tiles != nullptr, runs a persistent compact LPT grid with zero dead CTAs and O(1) tile lookup.
+template<int TY, int K, class C, bool Persistent = true, int MinBlocks = 2>
+__global__ void __launch_bounds__(C::NT, MinBlocks) gate_up_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
+                                                                   uint16_t* __restrict__ H) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    extern __shared__ __align__(128) uint8_t smem[];
+    __shared__ __align__(8) uint64_t s_mbar[C::NS];
+    __shared__ int s_t[3];
+    __shared__ int s_arow[C::TT];
+    __shared__ const uint8_t* s_rowp[C::ROWS];
+    const int nblk = 2 * (int) L.n_ff / C::ROWS;
+    const bool tma_on = (TY == kNvfp4) && P.tma_evict;
+    uint32_t mbar_phase[C::NS];
+#pragma unroll
+    for (int s = 0; s < C::NS; ++s) mbar_phase[s] = 0u;
+    if (tma_on) {
+        if ((int) threadIdx.x < C::NS) mbar_init(&s_mbar[threadIdx.x], (uint32_t) (C::NT / 32));
+        mbar_fence_init();
+        __syncthreads();
+    }
+    pdl_wait();   // the plan
+    pdl_launch_dependents();
+    const uint64_t pol = evict_first_policy();
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, g = lane >> 2, c = lane & 3;
+    const bool hbf = L.d_type == kMxfp8;
+    const bool have_tiles = (P.tiles != nullptr && P.n_tiles != nullptr);
+    const bool persistent = Persistent && have_tiles;
+    const int total_items = persistent ? (*P.n_tiles) * nblk : (int) blockIdx.x + 1;
+    const int step = persistent ? (int) gridDim.x : total_items;
+
+    for (int item = (int) blockIdx.x, iter = 0; item < total_items; item += step, ++iter) {
+        if constexpr (Persistent) {
+            if (iter > 0) {
+                if (tma_on) fence_proxy_async_shared();
+                __syncthreads();
+            }
+        }
+        const int tile = item / nblk, rblk = item - tile * nblk;
+        int gi, e0, n;
+        if (have_tiles) {
+            if constexpr (!Persistent) {
+                if (tile >= *P.n_tiles) return;
+            }
+            const ExpertTileDesc td = P.tiles[tile];
+            gi = td.gi;
+            e0 = td.e0;
+            n = td.n;
+        } else {
+            if (threadIdx.x < 32) find_tile<C::TT>(P, tile, s_t);
+            __syncthreads();
+            gi = s_t[0];
+            if (gi < 0) return;
+            e0 = s_t[1];
+            n = s_t[2];
+        }
+        const int i0 = rblk * C::ROWS / 2;
+        const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
+        for (int r = threadIdx.x; r < C::ROWS; r += C::NT) {
+            const bool up = r >= C::ROWS / 2;
+            s_rowp[r] = blob + (up ? L.up_off : 0) + (size_t) (i0 + (up ? r - C::ROWS / 2 : r)) * C::ROWB;
+        }
+        if (threadIdx.x < C::TT) s_arow[threadIdx.x] = (int) threadIdx.x < n ? P.tok[e0 + threadIdx.x] : 0;
+        __syncthreads();
+        const float sg = expert_scale<TY>(blob, L, 0), su = expert_scale<TY>(blob, L, 1);
+        const int i = i0 + 8 * w + g, pos = xh_pos(i);
+        const auto run = [&](auto nbc) {
+            constexpr int NB = decltype(nbc)::value;
+            float acc[NB][4][4];
+            item_loop<TY, K, true, C, NB>(smem, s_rowp, n, s_arow, X, acc, pol, false, tma_on, s_mbar, mbar_phase);
+#pragma unroll
+            for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const int t = nb * 8 + 2 * c + p;
+                    if (t >= n) continue;
+                    const float hv = swiglu(L, __fmul_rn(chains(acc[nb], p), sg), __fmul_rn(chains(acc[nb], 2 + p), su));
+                    const size_t at = (size_t) (e0 + t) * L.n_ff + pos;
+                    if (hbf) H[at] = __bfloat16_as_ushort(__float2bfloat16_rn(hv));
+                    else H[at] = __half_as_ushort(__float2half_rn(hv));
+                }
+        };
+        // the n8 blocks as a template constant (a runtime bound leaves predicated MMAs in the pipe)
+        switch ((n + 7) >> 3) {
+            case 1: run(std::integral_constant<int, 1>{}); break;
+            case 2: if constexpr (C::TT >= 16) run(std::integral_constant<int, 2>{}); break;
+            case 3: if constexpr (C::TT >= 24) run(std::integral_constant<int, 3>{}); break;
+            default: if constexpr (C::TT >= 32) run(std::integral_constant<int, 4>{}); break;
+        }
+    }
+#else
+    (void) P; (void) L; (void) X; (void) H;
+    __trap();
+#endif
+}
+
+/// What down_kernel's finish reads beside the plan. F provides, on the device:
+///   int seg(int row) const;              the segment (rows finished together) of a row
+///   int target(int seg) const;           the pairs a segment's ticket counts: its rows x k
+///   void finish(int seg, int c0, int tid, int nt, float* smem_fin) const;
+///   int* tickets;                        [segments][n_embd / kTicketCh], zero between calls
+template<class F>
+__device__ __forceinline__ void run_finishes(const F& f, const int* s_fin, int nfin, int tid, int nt, float* smem_fin) {
+    __syncthreads();
+    for (int i = 0; i < nfin; ++i) {
+        if (i > 0) __syncthreads();
+        f.finish(s_fin[i] >> 8, (s_fin[i] & 255) * kTicketCh, tid, nt, smem_fin);
+    }
+}
+
+/// Down: work item = tile * (n_embd / ROWS) + row block writes rows dst[e] [n_embd] (fp32) of its entries;
+/// with `fin`, then counts them on its segments' tickets and runs the finishes it completes. A programmatic dependent of
+/// gate/up: the plan, first weights, and L2 prefetches issue before pdl_wait().
+template<int TY, int K, class C, class F, bool Persistent = true, bool FusedFin = true, int MinBlocks = 2>
+__global__ void __launch_bounds__(C::NT, MinBlocks) down_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
+                                                                float* __restrict__ out, F f) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    extern __shared__ __align__(128) uint8_t smem[];
+    __shared__ __align__(8) uint64_t s_mbar[C::NS];
+    __shared__ int s_t[3];
+    __shared__ int s_arow[C::TT];
+    __shared__ const uint8_t* s_rowp[C::ROWS];
+    __shared__ int s_fin[FusedFin ? 2 * C::TT : 1];   // an item's runs x its tickets
+    __shared__ int s_nfin;
+    const int ncb = (int) L.n_embd / kTicketCh;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31, w = tid >> 5, g = lane >> 2, c = lane & 3;
+    const int nblk = (int) L.n_embd / C::ROWS;
+    const uint64_t pol = evict_first_policy();
+    const bool tma_on = (TY == kNvfp4) && P.tma_evict;
+    uint32_t mbar_phase[C::NS];
+#pragma unroll
+    for (int s = 0; s < C::NS; ++s) mbar_phase[s] = 0u;
+    if (tma_on) {
+        if (tid < C::NS) mbar_init(&s_mbar[tid], (uint32_t) (C::NT / 32));
+        mbar_fence_init();
+        __syncthreads();
+    }
+    const bool have_tiles = (P.tiles != nullptr && P.n_tiles != nullptr);
+    const bool persistent = Persistent && have_tiles;
+    const int total_items = persistent ? (*P.n_tiles) * nblk : (int) blockIdx.x + 1;
+    const int step = persistent ? (int) gridDim.x : total_items;
+
+    // Item 0: stage first NS-1 chunks BEFORE pdl_wait() (1D TMA evict_first(1.0) when BASALT_PATHB_MOE_TMA_EVICT=1, else cp_async8).
+    int gi0 = -1, e0_0 = 0, n_0 = 0, n0_0 = 0;
+    const uint8_t* blob0 = nullptr;
+    if ((int) blockIdx.x < total_items) {
+        const int tile0 = (int) blockIdx.x / nblk, rblk0 = (int) blockIdx.x - tile0 * nblk;
+        if (have_tiles) {
+            if (Persistent || tile0 < *P.n_tiles) {
+                const ExpertTileDesc td = P.tiles[tile0];
+                gi0 = td.gi; e0_0 = td.e0; n_0 = td.n;
+            }
+        } else {
+            if (tid < 32) find_tile<C::TT>(P, tile0, s_t);   // the plan came before gate/up
+            __syncthreads();
+            gi0 = s_t[0]; e0_0 = s_t[1]; n_0 = s_t[2];
+        }
+        if (gi0 >= 0) {
+            n0_0 = rblk0 * C::ROWS;
+            blob0 = reinterpret_cast<const uint8_t*>(P.ptr[gi0]);
+            for (int r = tid; r < C::ROWS; r += C::NT) s_rowp[r] = blob0 + L.down_off + (size_t) (n0_0 + r) * C::ROWB;
+            if (tid < C::TT) s_arow[tid] = e0_0 + tid;
+            __syncthreads();
+            if (tma_on) {
+                constexpr int kWarps = C::NT / 32;
+                constexpr int kRowsPerWarp = C::ROWS / kWarps;
+                if (lane == 0) {
+                    const int r0_w = w * kRowsPerWarp;
+#pragma unroll
+                    for (int q = 0; q < C::NS - 1; ++q) {
+                        uint8_t* ws = smem + q * C::SLOT;
+                        mbar_expect_tx(&s_mbar[q], (uint32_t) (kRowsPerWarp * C::WSZ));
+#pragma unroll
+                        for (int i = 0; i < kRowsPerWarp; ++i) {
+                            const int r = r0_w + i;
+                            const uintptr_t addr = reinterpret_cast<uintptr_t>(s_rowp[r]) + (uintptr_t) (q * C::CB);
+                            const uint8_t* a16 = reinterpret_cast<const uint8_t*>(addr & ~(uintptr_t) 15);
+                            tma_load_1d_evict(ws + r * C::WSZ, a16, (uint32_t) C::WSZ, &s_mbar[q], pol);
+                        }
+                    }
+                }
+            } else {
+                for (int q = 0; q < C::NS - 1; ++q) {
+                    uint8_t* ws = smem + q * C::SLOT;
+                    for (int id = tid; id < C::ROWS * C::WP; id += C::NT) {
+                        const int r = id / C::WP, p = id - r * C::WP;
+                        const uint8_t* a = s_rowp[r] + q * C::CB;
+                        const uint8_t* a8 = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(a) & ~(uintptr_t) 7);
+                        cp_async8(ws + r * C::WSZ + 8 * p, a8 + 8 * p, pol);
+                    }
+                }
+            }
+            if constexpr (Persistent) {
+                if (!tma_on) {
+                    for (int q = C::NS - 1; q < C::KC && q < C::NS + 1; ++q) {
+                        for (int r = tid; r < C::ROWS; r += C::NT) prefetch_l2(s_rowp[r] + q * C::CB);
+                    }
+                }
+            }
+        }
+    }
+    pdl_wait();   // gate/up's h
+    pdl_launch_dependents();
+    if (gi0 < 0) return;
+
+    for (int item = (int) blockIdx.x, iter = 0; item < total_items; item += step, ++iter) {
+        int gi, e0, n, n0;
+        const uint8_t* blob;
+        if (!Persistent || iter == 0) {
+            gi = gi0; e0 = e0_0; n = n_0; n0 = n0_0; blob = blob0;
+        } else {
+            if (tma_on) fence_proxy_async_shared();
+            __syncthreads();
+            const int tile = item / nblk, rblk = item - tile * nblk;
+            const ExpertTileDesc td = P.tiles[tile];
+            gi = td.gi; e0 = td.e0; n = td.n; n0 = rblk * C::ROWS;
+            blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
+            for (int r = tid; r < C::ROWS; r += C::NT) s_rowp[r] = blob + L.down_off + (size_t) (n0 + r) * C::ROWB;
+            if (tid < C::TT) s_arow[tid] = e0 + tid;
+            __syncthreads();
+        }
+        const float sd = expert_scale<TY>(blob, L, 2);
+        const int ch = n0 + 16 * w + 2 * g;
+        const auto run = [&](auto nbc) {
+            constexpr int NB = decltype(nbc)::value;
+            float acc[NB][4][4];
+            item_loop<TY, K, false, C, NB>(smem, s_rowp, n, s_arow, H, acc, pol, iter == 0, tma_on, s_mbar, mbar_phase);
+#pragma unroll
+            for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const int t = nb * 8 + 2 * c + p;
+                    if (t >= n) continue;
+                    const float2 v = make_float2(__fmul_rn(chains(acc[nb], p), sd), __fmul_rn(chains(acc[nb], 2 + p), sd));
+                    *reinterpret_cast<float2*>(out + (size_t) P.dst[e0 + t] * L.n_embd + ch) = v;
+                }
+        };
+        switch ((n + 7) >> 3) {
+            case 1: run(std::integral_constant<int, 1>{}); break;
+            case 2: if constexpr (C::TT >= 16) run(std::integral_constant<int, 2>{}); break;
+            case 3: if constexpr (C::TT >= 24) run(std::integral_constant<int, 3>{}); break;
+            default: if constexpr (C::TT >= 32) run(std::integral_constant<int, 4>{}); break;
+        }
+        if constexpr (!FusedFin) continue;
+        // Wave 2: Flush all subcores' out stores to L2 before warp 0's acq_rel GPU ticket RMW (eliminates 2nd fence, 100% PTX-sound).
+        static_assert(C::TT <= 32, "an item's entries fit a warp");
+        __threadfence();
+        __syncthreads();
+        if (tid < 32) {
+            const int sg = lane < n ? f.seg(P.tok[e0 + lane]) : -1;
+            const int before = __shfl_up_sync(0xffffffffu, sg, 1);
+            const bool head = lane < n && (lane == 0 || before != sg);
+            const unsigned heads = __ballot_sync(0xffffffffu, head);
+            if (lane == 0) s_nfin = 0;
+            __syncwarp();
+            if (head) {
+                const unsigned later = heads & ~((2u << lane) - 1u);
+                const int m = (later ? __ffs((int) later) - 1 : n) - lane;
+                const int tgt = f.target(sg);
+                for (int cb = n0 / kTicketCh; cb < (n0 + C::ROWS) / kTicketCh; ++cb) {
+                    const int old = atomic_add_acq_rel_gpu(&f.tickets[sg * ncb + cb], m);
+                    if (old + m == tgt) {
+                        f.tickets[sg * ncb + cb] = 0;
+                        s_fin[atomicAdd(&s_nfin, 1)] = sg << 8 | cb;
+                    }
+                }
+            }
+            __syncwarp();
+        }
+        __syncthreads();
+        const int nf = s_nfin;
+        if (nf) {
+            run_finishes(f, s_fin, nf, tid, C::NT, reinterpret_cast<float*>(smem));
+            if (Persistent && tma_on && item + step < total_items) {
+                __syncthreads();
+                fence_proxy_async_shared();
+            }
+        }
+    }
+#else
+    (void) P; (void) L; (void) H; (void) out; (void) f;
+    __trap();
+#endif
+}
+
+/// Tiles a call of `pairs` entries over at most `groups` groups can have.
+constexpr int max_tiles(int pairs, int groups, int tt) { return (pairs + tt - 1) / tt + (pairs < groups ? pairs : groups); }
+
+}  // namespace basalt::kernels::xt

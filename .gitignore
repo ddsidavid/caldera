@@ -1,0 +1,16 @@
+# Build artifacts
+build/
+bin/
+tools/*/build/
+
+# Downloaded model weights
+models/
+*.basalt
+*.gguf
+*.safetensors
+
+# Python / OS noise
+__pycache__/
+*.pyc
+.venv/
+.DS_Store

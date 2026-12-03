@@ -1,0 +1,144 @@
+// include/basalt/program/tokenizer.hpp - the byte-level BPE tokenizer the engine runs on request text.
+//
+// Tables load from the pack's tokenizer files (vocab.json, merges.txt, token_type.json). encode() splits the text at
+// special-token literals, pre-tokenizes the plain spans with the qwen35 rules, and merges each piece by lowest rank
+// first. The ids equal tools/tokenizer.py's. Nothing here knows a GPU or an OS. One thread encodes at a time.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <list>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace basalt::program {
+
+class Tokenizer {
+public:
+    /// A byte range of the text in which special-token literals stay ordinary text.
+    struct Span {
+        size_t begin = 0;
+        size_t end = 0;
+    };
+
+    /// `vocab_json` is {"token text": id}, `merges_txt` one "left right" pair per line, best rank first, `types_json`
+    /// one type per id (3 control, 4 user-defined). False with `err` on a malformed table.
+    /// The rule that splits text into pieces: byte offsets of the pieces' ends. Set before encode().
+    using PreTokenize = void (*)(const char* text, size_t size, std::vector<size_t>& ends);
+    void set_pretokenize(PreTokenize fn) { pretokenize_ = fn; }
+    /// A piece that is itself a vocabulary entry becomes that token whole, not merged from its bytes (Hugging Face
+    /// BPE's ignore_merges). Set before load().
+    void set_ignore_merges(bool on) { ignore_merges_ = on; }
+    /// SentencePiece's BPE (Hugging Face BPE with byte_fallback after a space -> U+2581 normalizer): a piece starts as its
+    /// characters, a character that is no vocabulary entry as its bytes' byte-fallback tokens (type 6), and U+2581 in the
+    /// text is a space. The tables then spell the space mark as a space. Set before load().
+    void set_sentencepiece(bool on) { spm_ = on; }
+
+    bool load(std::string_view vocab_json, std::string_view merges_txt, std::string_view types_json, std::string& err);
+    bool loaded() const { return !raw_.empty(); }
+    size_t vocab_size() const { return raw_.size(); }
+
+    /// Tokenizes UTF-8 `text` into `out`. Type-4 literals always become their token, type-3 ones only with
+    /// `parse_special`; a literal that starts inside a `plain` span is text. False with `err` if a piece cannot be built
+    /// from the vocabulary.
+    bool encode(std::string_view text, bool parse_special, const std::vector<Span>& plain, std::vector<int32_t>& out,
+                std::string& err);
+
+    /// The raw bytes one token stands for (empty for an id without a token).
+    const std::string& token_bytes(int32_t id) const { return raw_[(size_t) id]; }
+    /// Whether `id` is a special/control token (token_type 3 or 4).
+    bool is_special(int32_t id) const { return id >= 0 && (size_t) id < special_.size() && special_[(size_t) id] != 0; }
+
+private:
+    struct Merge {
+        uint64_t key = ~0ull;
+        uint32_t rank = 0;
+        int32_t result = -1;
+    };
+    struct Literal {
+        std::string text;
+        int32_t id = -1;
+        bool control = false;   // type 3: a literal only when parse_special is set
+    };
+    struct LiteralSet {
+        std::vector<Literal> lits;
+        std::vector<uint32_t> by_first[256];   // indexes into lits, longest first
+        bool first[256] = {};
+        int distinct_first = 0;
+        int single_first = -1;
+    };
+    struct MemoEntry {
+        uint64_t hash = 0;
+        uint32_t key_off = 0, key_len = 0, ids_off = 0, ids_len = 0;   // key_len 0: empty slot
+    };
+    struct HeapItem {
+        uint32_t rank;
+        uint32_t pos;
+        int32_t left;
+        int32_t right;
+        int32_t result;
+    };
+    struct MergeScratch {
+        std::vector<int32_t> sym;
+        std::vector<int32_t> next;
+        std::vector<int32_t> prev;
+        std::vector<uint8_t> dead;
+        std::vector<HeapItem> heap;
+    };
+    struct SegKey {
+        uint64_t h0 = 0, h1 = 0;
+        size_t len = 0;
+        bool operator==(const SegKey&) const = default;
+    };
+    struct SegKeyHash {
+        size_t operator()(const SegKey& k) const noexcept {
+            return (size_t) (k.h0 ^ (k.h1 * 0x9E3779B97F4A7C15ull) ^ (k.len * 0xFF51AFD7ED558CCDull));
+        }
+    };
+    struct SegEntry {
+        SegKey key;
+        std::string text;
+        std::vector<int32_t> ids;
+    };
+
+    int32_t find_merge(int32_t left, int32_t right, uint32_t& rank) const;
+    bool merge_piece_with(const uint8_t* p, size_t n, MergeScratch& sc, std::vector<int32_t>& out, std::string& err) const;
+    bool merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& out, std::string& err);
+    bool encode_plain(std::string_view text, std::vector<int32_t>& out, std::string& err);
+    void memo_grow();
+    static void build_literals(LiteralSet& set, const std::vector<Literal>& all);
+
+    std::vector<std::string> raw_;          // token id -> bytes
+    std::vector<uint8_t> special_;          // 1 for control/user-defined special tokens (type 3 or 4)
+    int32_t byte_id_[256];                  // byte -> its single-byte token, or -1
+    std::vector<Merge> merges_;             // open addressing, power-of-two size
+    uint64_t merge_mask_ = 0;
+    LiteralSet always_, all_;               // type 4 only, and types 3 and 4
+
+    std::vector<MemoEntry> memo_;
+    size_t memo_used_ = 0;
+    std::string memo_keys_;
+    std::vector<int32_t> memo_ids_;
+
+    PreTokenize pretokenize_ = nullptr;
+    bool ignore_merges_ = false;
+    bool spm_ = false;
+    std::unordered_map<std::string_view, int32_t> chars_;   // sentencepiece: a one-character entry's bytes (in raw_) -> its id
+    std::unordered_map<std::string_view, int32_t> whole_;   // with ignore_merges: a plain entry's bytes (in raw_) -> its id
+    // scratch for the pre-tokenizer and the merger, kept between calls
+    std::vector<size_t> ends_;
+    MergeScratch scratch_;
+    // v19 W1: Thread-safe locks enabling concurrent 8-thread C++ BPE pool without data races.
+    mutable std::shared_mutex memo_mu_;
+    mutable std::mutex seg_mu_;
+    // C-27: Exact-bytes turn/segment LRU cache (256 MiB / 1024 entries) for fast Block-0 & multi-turn BPE.
+    std::list<SegEntry> seg_lru_;
+    std::unordered_map<SegKey, std::list<SegEntry>::iterator, SegKeyHash> seg_map_;
+    size_t seg_bytes_ = 0;
+};
+
+}  // namespace basalt::program
